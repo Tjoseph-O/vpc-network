@@ -1,0 +1,879 @@
+#!/usr/bin/env python3
+"""
+vpcctl - Virtual Private Cloud Controller
+A tool to manage Linux-based virtual networks using native primitives
+"""
+
+import argparse
+import subprocess
+import sys
+import json
+import os
+from datetime import datetime
+import ipaddress
+
+# State file to track VPCs
+STATE_FILE = "/var/lib/vpcctl/state.json"
+
+class Colors:
+    """ANSI color codes for terminal output"""
+    HEADER = '\033[95m'
+    BLUE = '\033[94m'
+    GREEN = '\033[92m'
+    YELLOW = '\033[93m'
+    RED = '\033[91m'
+    END = '\033[0m'
+    BOLD = '\033[1m'
+
+def log(message, level="INFO"):
+    """Log with timestamp and color"""
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    color = Colors.BLUE
+    if level == "ERROR":
+        color = Colors.RED
+    elif level == "SUCCESS":
+        color = Colors.GREEN
+    elif level == "WARNING":
+        color = Colors.YELLOW
+    
+    print(f"{color}[{timestamp}] {level}: {message}{Colors.END}")
+
+def run_command(cmd, check=True, silent=False):
+    """Execute shell command and return output"""
+    try:
+        if not silent:
+            log(f"Executing: {cmd}", "INFO")
+        result = subprocess.run(
+            cmd,
+            shell=True,
+            check=check,
+            capture_output=True,
+            text=True
+        )
+        return result.stdout.strip()
+    except subprocess.CalledProcessError as e:
+        log(f"Command failed: {e.stderr}", "ERROR")
+        if check:
+            sys.exit(1)
+        return None
+
+def load_state():
+    """Load VPC state from file"""
+    if not os.path.exists(STATE_FILE):
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        return {"vpcs": {}}
+    
+    try:
+        with open(STATE_FILE, 'r') as f:
+            return json.load(f)
+    except json.JSONDecodeError:
+        log("State file corrupted, creating new one", "WARNING")
+        return {"vpcs": {}}
+
+def save_state(state):
+    """Save VPC state to file"""
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    with open(STATE_FILE, 'w') as f:
+        json.dump(state, f, indent=2)
+    log("State saved", "INFO")
+
+def create_vpc(args):
+    """Create a new VPC"""
+    vpc_name = args.name
+    cidr = args.cidr
+    
+    log(f"Creating VPC '{vpc_name}' with CIDR {cidr}", "INFO")
+    
+    # Validate CIDR
+    try:
+        network = ipaddress.ip_network(cidr)
+    except ValueError as e:
+        log(f"Invalid CIDR: {e}", "ERROR")
+        sys.exit(1)
+    
+    # Load current state
+    state = load_state()
+
+    if not state["vpcs"]:
+        enable_bridge_netfilter()
+    
+    # Check if VPC already exists
+    if vpc_name in state["vpcs"]:
+        log(f"VPC '{vpc_name}' already exists", "ERROR")
+        sys.exit(1)
+    
+    # Check for CIDR conflicts with existing VPCs
+    for existing_vpc in state["vpcs"].values():
+        existing_network = ipaddress.ip_network(existing_vpc["cidr"])
+        if network.overlaps(existing_network):
+            log(f"CIDR conflicts with existing VPC '{existing_vpc['name']}'", "ERROR")
+            sys.exit(1)
+    
+    # Create bridge for this VPC
+    bridge_name = f"br-{vpc_name}"
+    run_command(f"ip link add {bridge_name} type bridge")
+    run_command(f"ip link set {bridge_name} up")
+    
+    # Assign IP to bridge (will act as gateway)
+    # Use first usable IP from CIDR for bridge
+    bridge_ip = str(list(network.hosts())[0])
+    run_command(f"ip addr add {bridge_ip}/{network.prefixlen} dev {bridge_name}")
+    
+    log(f"Created bridge '{bridge_name}' with IP {bridge_ip}/{network.prefixlen}", "SUCCESS")
+    
+    # Enable IP forwarding on the bridge
+    run_command("sysctl -w net.ipv4.ip_forward=1", silent=True)
+    
+    # Save state
+    state["vpcs"][vpc_name] = {
+        "name": vpc_name,
+        "cidr": cidr,
+        "bridge": bridge_name,
+        "bridge_ip": bridge_ip,
+        "subnets": {},
+        "created_at": datetime.now().isoformat()
+    }
+    save_state(state)
+    
+    log(f"VPC '{vpc_name}' created successfully", "SUCCESS")
+    isolate_vpcs()
+
+def list_vpcs(args):
+    """List all VPCs"""
+    state = load_state()
+    
+    if not state["vpcs"]:
+        print("\nNo VPCs found")
+        return
+    
+    print("\n" + "="*80)
+    print(f"{Colors.BOLD}Virtual Private Clouds{Colors.END}")
+    print("="*80)
+    
+    for vpc_name, vpc_data in state["vpcs"].items():
+        print(f"\n{Colors.BOLD}{Colors.BLUE}VPC: {vpc_name}{Colors.END}")
+        print(f"  CIDR:       {vpc_data['cidr']}")
+        print(f"  Bridge:     {vpc_data['bridge']} ({vpc_data['bridge_ip']})")
+        print(f"  Subnets:    {len(vpc_data['subnets'])}")
+        
+        if vpc_data['subnets']:
+            print(f"\n  {Colors.BOLD}Subnets:{Colors.END}")
+            for subnet_name, subnet_data in vpc_data['subnets'].items():
+                print(f"    - {subnet_name}")
+                print(f"      CIDR:      {subnet_data['cidr']}")
+                print(f"      IP:        {subnet_data['ip']}")
+                print(f"      Namespace: {subnet_data['namespace']}")
+        print()
+
+def delete_vpc(args):
+    vpc_name = args.name
+    
+    log(f"Deleting VPC '{vpc_name}'", "INFO")
+    
+    state = load_state()
+    
+    if vpc_name not in state["vpcs"]:
+        log(f"VPC '{vpc_name}' not found", "ERROR")
+        sys.exit(1)
+    
+    vpc_data = state["vpcs"][vpc_name]
+    bridge_name = vpc_data["bridge"]
+    vpc_cidr = vpc_data["cidr"]  # NEW: Get CIDR before deleting
+    
+    # Delete all subnets first
+    subnet_names = list(vpc_data["subnets"].keys())
+    for subnet_name in subnet_names:
+        log(f"Deleting subnet '{subnet_name}'", "INFO")
+        delete_subnet_internal(vpc_name, subnet_name, state)
+    
+    # Disable NAT if enabled
+    if vpc_data.get("nat_enabled"):
+        interface = vpc_data.get("nat_interface", "eth0")
+        run_command(f"iptables -t nat -D POSTROUTING -s {vpc_cidr} -o {interface} -j MASQUERADE", check=False)
+        run_command(f"iptables -D FORWARD -s {vpc_cidr} -j ACCEPT", check=False)
+        run_command(f"iptables -D FORWARD -d {vpc_cidr} -j ACCEPT", check=False)
+    
+    # NEW: Remove isolation rules before deleting from state
+    remove_vpc_isolation(vpc_cidr)
+    
+    # Delete bridge
+    run_command(f"ip link set {bridge_name} down", check=False)
+    run_command(f"ip link delete {bridge_name}", check=False)
+    log(f"Deleted bridge '{bridge_name}'", "SUCCESS")
+    
+    # Remove from state
+    del state["vpcs"][vpc_name]
+    save_state(state)
+    
+    log(f"VPC '{vpc_name}' deleted successfully", "SUCCESS")
+
+def get_iptables_command():
+    """Detect whether to use iptables or iptables-legacy"""
+    # Try iptables-nft first (modern)
+    result = run_command("iptables -V", check=False, silent=True)
+    if result and "nf_tables" in result:
+        return "iptables"
+    
+    # Fall back to iptables-legacy
+    result = run_command("iptables-legacy -V", check=False, silent=True)
+    if result:
+        return "iptables-legacy"
+    
+    # Default to iptables
+    return "iptables"
+
+# Store it globally
+IPTABLES_CMD = get_iptables_command()
+
+def isolate_vpcs():
+    """Add iptables rules to isolate VPCs from each other"""
+    state = load_state()
+    vpcs = state.get("vpcs", {})
+    
+    log(f"Checking VPC isolation... {len(vpcs)} VPCs exist", "INFO")
+    
+    if len(vpcs) < 2:
+        log("Only one VPC exists, no isolation needed", "INFO")
+        return
+    
+    vpc_list = list(vpcs.values())
+    log(f"Creating isolation rules between {len(vpc_list)} VPCs", "INFO")
+    
+    for i in range(len(vpc_list)):
+        for j in range(i + 1, len(vpc_list)):
+            cidr1 = vpc_list[i]["cidr"]
+            cidr2 = vpc_list[j]["cidr"]
+            name1 = vpc_list[i]["name"]
+            name2 = vpc_list[j]["name"]
+            
+            log(f"Adding DROP rule: {cidr1} -> {cidr2}", "INFO")
+            # Block traffic from VPC1 to VPC2
+            result1 = run_command(
+                f"iptables -I FORWARD 1 -s {cidr1} -d {cidr2} -j DROP",
+                check=False,
+                silent=False  # Show output for debugging
+            )
+            
+            log(f"Adding DROP rule: {cidr2} -> {cidr1}", "INFO")
+            # Block traffic from VPC2 to VPC1
+            result2 = run_command(
+                f"iptables -I FORWARD 1 -s {cidr2} -d {cidr1} -j DROP",
+                check=False,
+                silent=False  # Show output for debugging
+            )
+            
+            # Verify rules were added
+            run_command("iptables -L FORWARD -n | grep DROP | head -5", check=False, silent=False)
+            
+            log(f"Isolated VPC '{name1}' ({cidr1}) from VPC '{name2}' ({cidr2})", "SUCCESS")
+
+
+
+
+def enable_bridge_netfilter():
+    """Enable bridge netfilter to make iptables work with bridges"""
+    # Load br_netfilter module
+    run_command("modprobe br_netfilter", check=False, silent=True)
+    
+    # Enable bridge netfilter for iptables
+    run_command("sysctl -w net.bridge.bridge-nf-call-iptables=1", check=False, silent=True)
+    run_command("sysctl -w net.bridge.bridge-nf-call-ip6tables=1", check=False, silent=True)
+    
+    log("Bridge netfilter enabled for iptables", "SUCCESS")
+
+
+def remove_vpc_isolation(vpc_cidr):
+    """Remove isolation rules for a VPC being deleted"""
+    state = load_state()
+    vpcs = state.get("vpcs", {})
+    
+    # Remove all isolation rules involving this VPC
+    for vpc_data in vpcs.values():
+        other_cidr = vpc_data["cidr"]
+        if other_cidr != vpc_cidr:
+            # Try to remove both directions
+            run_command(
+                f"iptables -D FORWARD -s {vpc_cidr} -d {other_cidr} -j DROP",
+                check=False,
+                silent=True
+            )
+            run_command(
+                f"iptables -D FORWARD -s {other_cidr} -d {vpc_cidr} -j DROP",
+                check=False,
+                silent=True
+            )
+
+def create_subnet(args):
+    """Create a subnet within a VPC"""
+    vpc_name = args.vpc
+    subnet_name = args.name
+    cidr = args.cidr
+    subnet_type = getattr(args, 'type', 'private')  # Default to private
+    
+    log(f"Creating {subnet_type} subnet '{subnet_name}' in VPC '{vpc_name}' with CIDR {cidr}", "INFO")
+    
+    # Validate CIDR
+    try:
+        network = ipaddress.ip_network(cidr)
+    except ValueError as e:
+        log(f"Invalid CIDR: {e}", "ERROR")
+        sys.exit(1)
+    
+    state = load_state()
+    
+    if vpc_name not in state["vpcs"]:
+        log(f"VPC '{vpc_name}' not found", "ERROR")
+        sys.exit(1)
+    
+    vpc_data = state["vpcs"][vpc_name]
+    vpc_network = ipaddress.ip_network(vpc_data["cidr"])
+    
+    # Check if subnet CIDR is within VPC CIDR
+    if not network.subnet_of(vpc_network):
+        log(f"Subnet CIDR must be within VPC CIDR {vpc_data['cidr']}", "ERROR")
+        sys.exit(1)
+    
+    # Check for conflicts with existing subnets
+    for existing_subnet in vpc_data["subnets"].values():
+        existing_network = ipaddress.ip_network(existing_subnet["cidr"])
+        if network.overlaps(existing_network):
+            log(f"CIDR conflicts with existing subnet '{existing_subnet['name']}'", "ERROR")
+            sys.exit(1)
+    
+    if subnet_name in vpc_data["subnets"]:
+        log(f"Subnet '{subnet_name}' already exists in VPC '{vpc_name}'", "ERROR")
+        sys.exit(1)
+    
+    # Create network namespace for this subnet
+    ns_name = f"ns-{vpc_name}-{subnet_name}"
+    run_command(f"ip netns add {ns_name}")
+    run_command(f"ip netns exec {ns_name} ip link set lo up")
+    log(f"Created namespace '{ns_name}'", "SUCCESS")
+    
+    # Use shorter veth names
+    import hashlib
+    subnet_hash = hashlib.md5(f"{vpc_name}-{subnet_name}".encode()).hexdigest()[:6]
+    veth_ns = f"v-{subnet_hash}-n"
+    veth_br = f"v-{subnet_hash}-b"
+    
+    run_command(f"ip link add {veth_ns} type veth peer name {veth_br}")
+    log(f"Created veth pair: {veth_ns} <-> {veth_br}", "SUCCESS")
+    
+    # Move one end to namespace
+    run_command(f"ip link set {veth_ns} netns {ns_name}")
+    
+    # Connect other end to bridge
+    bridge_name = vpc_data["bridge"]
+    run_command(f"ip link set {veth_br} master {bridge_name}")
+    run_command(f"ip link set {veth_br} up")
+    
+    # Use VPC's prefix length
+    subnet_ip = str(list(network.hosts())[1])
+    vpc_prefix = vpc_network.prefixlen
+    
+    # Assign IP with VPC prefix
+    run_command(f"ip netns exec {ns_name} ip addr add {subnet_ip}/{vpc_prefix} dev {veth_ns}")
+    run_command(f"ip netns exec {ns_name} ip link set {veth_ns} up")
+    
+    # Add default route through bridge
+    bridge_ip = vpc_data["bridge_ip"]
+    run_command(f"ip netns exec {ns_name} ip route add default via {bridge_ip}")
+    
+    log(f"Assigned IP {subnet_ip}/{vpc_prefix} to subnet", "SUCCESS")
+    
+    # Save state with subnet type
+    vpc_data["subnets"][subnet_name] = {
+        "name": subnet_name,
+        "cidr": cidr,
+        "type": subnet_type,  # NEW: Save subnet type
+        "namespace": ns_name,
+        "ip": subnet_ip,
+        "veth_ns": veth_ns,
+        "veth_br": veth_br,
+        "created_at": datetime.now().isoformat()
+    }
+    save_state(state)
+    
+    log(f"{subnet_type.capitalize()} subnet '{subnet_name}' created successfully", "SUCCESS")
+
+
+def enable_nat(args):
+    """Enable NAT gateway for a VPC to allow internet access"""
+    vpc_name = args.vpc
+    interface = args.interface
+    
+    log(f"Enabling NAT gateway for VPC '{vpc_name}' via interface '{interface}'", "INFO")
+    
+    state = load_state()
+    
+    if vpc_name not in state["vpcs"]:
+        log(f"VPC '{vpc_name}' not found", "ERROR")
+        sys.exit(1)
+    
+    vpc_data = state["vpcs"][vpc_name]
+    vpc_cidr = vpc_data["cidr"]
+    
+    # Check if interface exists
+    result = run_command(f"ip link show {interface}", check=False, silent=True)
+    if not result:
+        log(f"Interface '{interface}' not found", "ERROR")
+        sys.exit(1)
+    
+    # Enable IP forwarding (should already be enabled, but ensure it)
+    run_command("sysctl -w net.ipv4.ip_forward=1", silent=True)
+    log("IP forwarding enabled", "SUCCESS")
+    
+    # Add iptables NAT rule for the VPC CIDR
+    # This allows outbound traffic from VPC to be masqueraded
+    nat_rule = f"iptables -t nat -A POSTROUTING -s {vpc_cidr} -o {interface} -j MASQUERADE"
+    run_command(nat_rule)
+    log(f"Added NAT rule for {vpc_cidr} on {interface}", "SUCCESS")
+    
+    # Add forward rules
+    run_command(f"iptables -A FORWARD -s {vpc_cidr} -j ACCEPT")
+    run_command(f"iptables -A FORWARD -d {vpc_cidr} -j ACCEPT")
+    log(f"Added forwarding rules for {vpc_cidr}", "SUCCESS")
+    
+    # Save NAT config in state
+    vpc_data["nat_enabled"] = True
+    vpc_data["nat_interface"] = interface
+    save_state(state)
+    
+    log(f"NAT gateway enabled for VPC '{vpc_name}'", "SUCCESS")
+    log(f"Public subnets in this VPC can now access the internet", "INFO")
+
+def disable_nat(args):
+    """Disable NAT gateway for a VPC"""
+    vpc_name = args.vpc
+    
+    log(f"Disabling NAT gateway for VPC '{vpc_name}'", "INFO")
+    
+    state = load_state()
+    
+    if vpc_name not in state["vpcs"]:
+        log(f"VPC '{vpc_name}' not found", "ERROR")
+        sys.exit(1)
+    
+    vpc_data = state["vpcs"][vpc_name]
+    
+    if not vpc_data.get("nat_enabled"):
+        log(f"NAT is not enabled for VPC '{vpc_name}'", "WARNING")
+        return
+    
+    vpc_cidr = vpc_data["cidr"]
+    interface = vpc_data.get("nat_interface", "eth0")
+    
+    # Remove iptables rules
+    run_command(f"iptables -t nat -D POSTROUTING -s {vpc_cidr} -o {interface} -j MASQUERADE", check=False)
+    run_command(f"iptables -D FORWARD -s {vpc_cidr} -j ACCEPT", check=False)
+    run_command(f"iptables -D FORWARD -d {vpc_cidr} -j ACCEPT", check=False)
+    
+    log(f"Removed NAT rules for {vpc_cidr}", "SUCCESS")
+    
+    # Update state
+    vpc_data["nat_enabled"] = False
+    vpc_data.pop("nat_interface", None)
+    save_state(state)
+    
+    log(f"NAT gateway disabled for VPC '{vpc_name}'", "SUCCESS")
+
+def delete_subnet(args):
+    """Delete a subnet from a VPC"""
+    vpc_name = args.vpc
+    subnet_name = args.name
+    
+    log(f"Deleting subnet '{subnet_name}' from VPC '{vpc_name}'", "INFO")
+    
+    state = load_state()
+    
+    if vpc_name not in state["vpcs"]:
+        log(f"VPC '{vpc_name}' not found", "ERROR")
+        sys.exit(1)
+    
+    delete_subnet_internal(vpc_name, subnet_name, state)
+    save_state(state)
+    
+    log(f"Subnet '{subnet_name}' deleted successfully", "SUCCESS")
+
+def delete_subnet_internal(vpc_name, subnet_name, state):
+    """Internal function to delete subnet"""
+    vpc_data = state["vpcs"][vpc_name]
+    
+    if subnet_name not in vpc_data["subnets"]:
+        log(f"Subnet '{subnet_name}' not found in VPC '{vpc_name}'", "WARNING")
+        return
+    
+    subnet_data = vpc_data["subnets"][subnet_name]
+    ns_name = subnet_data["namespace"]
+    veth_br = subnet_data["veth_br"]
+    
+    # Delete namespace (this also removes the veth end inside it)
+    run_command(f"ip netns delete {ns_name}", check=False)
+    log(f"Deleted namespace '{ns_name}'", "SUCCESS")
+    
+    # Delete the bridge-side veth (may already be gone)
+    run_command(f"ip link delete {veth_br}", check=False)
+    
+    # Remove from state
+    del vpc_data["subnets"][subnet_name]
+
+def exec_subnet(args):
+    """Execute a command in a subnet namespace"""
+    vpc_name = args.vpc
+    subnet_name = args.subnet
+    command = args.command
+    
+    state = load_state()
+    
+    if vpc_name not in state["vpcs"]:
+        log(f"VPC '{vpc_name}' not found", "ERROR")
+        sys.exit(1)
+    
+    vpc_data = state["vpcs"][vpc_name]
+    
+    if subnet_name not in vpc_data["subnets"]:
+        log(f"Subnet '{subnet_name}' not found in VPC '{vpc_name}'", "ERROR")
+        sys.exit(1)
+    
+    subnet_data = vpc_data["subnets"][subnet_name]
+    ns_name = subnet_data["namespace"]
+    
+    log(f"Executing command in subnet '{subnet_name}': {command}", "INFO")
+    
+    # Execute command without capturing output (interactive)
+    os.system(f"ip netns exec {ns_name} {command}")
+
+def show_info(args):
+    """Show detailed information about a VPC"""
+    vpc_name = args.name
+    
+    state = load_state()
+    
+    if vpc_name not in state["vpcs"]:
+        log(f"VPC '{vpc_name}' not found", "ERROR")
+        sys.exit(1)
+    
+    vpc_data = state["vpcs"][vpc_name]
+    
+    print("\n" + "="*80)
+    print(f"{Colors.BOLD}{Colors.BLUE}VPC: {vpc_name}{Colors.END}")
+    print("="*80)
+    print(f"CIDR:       {vpc_data['cidr']}")
+    print(f"Bridge:     {vpc_data['bridge']}")
+    print(f"Bridge IP:  {vpc_data['bridge_ip']}")
+    print(f"Created:    {vpc_data.get('created_at', 'N/A')}")
+    print(f"\n{Colors.BOLD}Subnets ({len(vpc_data['subnets'])}){Colors.END}")
+    print("-"*80)
+    
+    if not vpc_data['subnets']:
+        print("No subnets")
+    else:
+        for subnet_name, subnet_data in vpc_data['subnets'].items():
+            print(f"\n{Colors.GREEN}Subnet: {subnet_name}{Colors.END}")
+            print(f"  CIDR:       {subnet_data['cidr']}")
+            print(f"  IP:         {subnet_data['ip']}")
+            print(f"  Namespace:  {subnet_data['namespace']}")
+            print(f"  veth pair:  {subnet_data['veth_ns']} <-> {subnet_data['veth_br']}")
+            print(f"  Created:    {subnet_data.get('created_at', 'N/A')}")
+    
+    print("\n" + "="*80 + "\n")
+
+def list_subnets(args):
+    """List all subnets in a VPC"""
+    vpc_name = args.vpc
+    
+    state = load_state()
+    
+    if vpc_name not in state["vpcs"]:
+        log(f"VPC '{vpc_name}' not found", "ERROR")
+        sys.exit(1)
+    
+    vpc_data = state["vpcs"][vpc_name]
+    
+    print("\n" + "="*80)
+    print(f"{Colors.BOLD}Subnets in VPC: {vpc_name}{Colors.END}")
+    
+    # Show NAT status
+    if vpc_data.get("nat_enabled"):
+        print(f"{Colors.GREEN}NAT Gateway: Enabled (via {vpc_data.get('nat_interface')}){Colors.END}")
+    else:
+        print(f"{Colors.YELLOW}NAT Gateway: Disabled{Colors.END}")
+    
+    print("="*80)
+    
+    if not vpc_data['subnets']:
+        print("No subnets found")
+        return
+    
+    for subnet_name, subnet_data in vpc_data['subnets'].items():
+        subnet_type = subnet_data.get('type', 'private')
+        type_color = Colors.GREEN if subnet_type == 'public' else Colors.YELLOW
+        
+        print(f"\n{Colors.BOLD}● {subnet_name}{Colors.END} ({type_color}{subnet_type}{Colors.END})")
+        print(f"  CIDR:      {subnet_data['cidr']}")
+        print(f"  IP:        {subnet_data['ip']}")
+        print(f"  Namespace: {subnet_data['namespace']}")
+        print(f"  Created:   {subnet_data.get('created_at', 'N/A')}")
+    print()
+
+
+def test_connectivity(args):
+    """Test connectivity between subnets or to external hosts"""
+    vpc_name = args.vpc
+    subnet_name = args.subnet
+    target = args.target
+    
+    state = load_state()
+    
+    if vpc_name not in state["vpcs"]:
+        log(f"VPC '{vpc_name}' not found", "ERROR")
+        sys.exit(1)
+    
+    vpc_data = state["vpcs"][vpc_name]
+    
+    if subnet_name not in vpc_data["subnets"]:
+        log(f"Subnet '{subnet_name}' not found", "ERROR")
+        sys.exit(1)
+    
+    ns_name = vpc_data["subnets"][subnet_name]["namespace"]
+    
+    print(f"\n{Colors.BOLD}Testing connectivity from {subnet_name} to {target}{Colors.END}")
+    print("-" * 60)
+    
+    # Ping test
+    result = run_command(f"ip netns exec {ns_name} ping -c 4 -W 2 {target}", check=False, silent=True)
+    if result:
+        print(f"{Colors.GREEN}✓ Ping successful{Colors.END}")
+        print(result)
+    else:
+        print(f"{Colors.RED}✗ Ping failed{Colors.END}")
+    
+    print()
+
+
+def describe_subnet(args):
+    """Show detailed information about a specific subnet"""
+    vpc_name = args.vpc
+    subnet_name = args.subnet
+    
+    state = load_state()
+    
+    if vpc_name not in state["vpcs"]:
+        log(f"VPC '{vpc_name}' not found", "ERROR")
+        sys.exit(1)
+    
+    vpc_data = state["vpcs"][vpc_name]
+    
+    if subnet_name not in vpc_data["subnets"]:
+        log(f"Subnet '{subnet_name}' not found", "ERROR")
+        sys.exit(1)
+    
+    subnet_data = vpc_data["subnets"][subnet_name]
+    ns_name = subnet_data["namespace"]
+    
+    print("\n" + "="*80)
+    print(f"{Colors.BOLD}Subnet: {subnet_name} (VPC: {vpc_name}){Colors.END}")
+    print("="*80)
+    print(f"CIDR:       {subnet_data['cidr']}")
+    print(f"IP:         {subnet_data['ip']}")
+    print(f"Namespace:  {ns_name}")
+    print(f"veth pair:  {subnet_data['veth_ns']} <-> {subnet_data['veth_br']}")
+    print(f"Created:    {subnet_data.get('created_at', 'N/A')}")
+    
+    # Show network interfaces
+    print(f"\n{Colors.BOLD}Network Interfaces:{Colors.END}")
+    print("-" * 80)
+    run_command(f"ip netns exec {ns_name} ip addr show", check=False)
+    
+    # Show routing table
+    print(f"\n{Colors.BOLD}Routing Table:{Colors.END}")
+    print("-" * 80)
+    run_command(f"ip netns exec {ns_name} ip route show", check=False)
+    
+    # Show ARP table
+    print(f"\n{Colors.BOLD}ARP Table:{Colors.END}")
+    print("-" * 80)
+    run_command(f"ip netns exec {ns_name} ip neigh show", check=False)
+    
+    print("\n" + "="*80 + "\n")
+
+
+
+
+
+def apply_policy(args):
+    """Apply firewall policy to a subnet"""
+    vpc_name = args.vpc
+    subnet_name = args.subnet
+    policy_file = args.policy
+    
+    state = load_state()
+    
+    if vpc_name not in state["vpcs"]:
+        log(f"VPC '{vpc_name}' not found", "ERROR")
+        sys.exit(1)
+    
+    vpc_data = state["vpcs"][vpc_name]
+    
+    if subnet_name not in vpc_data["subnets"]:
+        log(f"Subnet '{subnet_name}' not found", "ERROR")
+        sys.exit(1)
+    
+    subnet_data = vpc_data["subnets"][subnet_name]
+    ns_name = subnet_data["namespace"]
+    
+    # Read policy file
+    try:
+        with open(policy_file, 'r') as f:
+            policy = json.load(f)
+    except FileNotFoundError:
+        log(f"Policy file not found: {policy_file}", "ERROR")
+        sys.exit(1)
+    
+    log(f"Applying policy to subnet '{subnet_name}'", "INFO")
+    
+    # Apply ingress rules
+    for rule in policy.get("ingress", []):
+        port = rule["port"]
+        protocol = rule["protocol"]
+        action = rule["action"].upper()
+        
+        if action == "ALLOW":
+            iptables_action = "ACCEPT"
+        else:
+            iptables_action = "DROP"
+        
+        cmd = f"ip netns exec {ns_name} iptables -A INPUT -p {protocol} --dport {port} -j {iptables_action}"
+        run_command(cmd)
+        log(f"Rule added: {action} {protocol}/{port}", "SUCCESS")
+    
+    log("Policy applied successfully", "SUCCESS")
+
+
+
+
+
+
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="vpcctl - Virtual Private Cloud Controller for Linux",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Create a VPC
+  vpcctl create-vpc --name myvpc --cidr 10.0.0.0/16
+  
+  # Create subnets
+  vpcctl create-subnet --vpc myvpc --name public --cidr 10.0.1.0/24 --type public
+  vpcctl create-subnet --vpc myvpc --name private --cidr 10.0.2.0/24 --type private
+  
+  # Enable NAT
+  vpcctl enable-nat --vpc myvpc --interface eth0
+  
+  # Test connectivity
+  vpcctl test --vpc myvpc --subnet public --target 8.8.8.8
+        """
+    )
+    subparsers = parser.add_subparsers(dest='command', help='Available commands')
+    
+    # Create VPC
+    create_vpc_parser = subparsers.add_parser('create-vpc', help='Create a new VPC')
+    create_vpc_parser.add_argument('--name', required=True, help='VPC name')
+    create_vpc_parser.add_argument('--cidr', required=True, help='CIDR block (e.g., 10.0.0.0/16)')
+    
+    # List VPCs
+    list_parser = subparsers.add_parser('list-vpcs', help='List all VPCs')
+    
+    # Show VPC info
+    info_parser = subparsers.add_parser('show', help='Show detailed VPC information')
+    info_parser.add_argument('--name', required=True, help='VPC name')
+    
+    # Delete VPC
+    delete_vpc_parser = subparsers.add_parser('delete-vpc', help='Delete a VPC')
+    delete_vpc_parser.add_argument('--name', required=True, help='VPC name')
+    
+    # Create Subnet
+    create_subnet_parser = subparsers.add_parser('create-subnet', help='Create a subnet in a VPC')
+    create_subnet_parser.add_argument('--vpc', required=True, help='VPC name')
+    create_subnet_parser.add_argument('--name', required=True, help='Subnet name')
+    create_subnet_parser.add_argument('--cidr', required=True, help='Subnet CIDR (e.g., 10.0.1.0/24)')
+    create_subnet_parser.add_argument('--type', choices=['public', 'private'], default='private',
+                                       help='Subnet type: public or private (default: private)')
+    
+    # List Subnets
+    list_subnets_parser = subparsers.add_parser('list-subnets', help='List subnets in a VPC')
+    list_subnets_parser.add_argument('--vpc', required=True, help='VPC name')
+    
+    # Describe Subnet
+    describe_subnet_parser = subparsers.add_parser('describe-subnet', help='Show detailed subnet information')
+    describe_subnet_parser.add_argument('--vpc', required=True, help='VPC name')
+    describe_subnet_parser.add_argument('--subnet', required=True, help='Subnet name')
+    
+    # Delete Subnet
+    delete_subnet_parser = subparsers.add_parser('delete-subnet', help='Delete a subnet')
+    delete_subnet_parser.add_argument('--vpc', required=True, help='VPC name')
+    delete_subnet_parser.add_argument('--name', required=True, help='Subnet name')
+    
+    # Enable NAT
+    enable_nat_parser = subparsers.add_parser('enable-nat', help='Enable NAT gateway for internet access')
+    enable_nat_parser.add_argument('--vpc', required=True, help='VPC name')
+    enable_nat_parser.add_argument('--interface', required=True, help='Host network interface (e.g., eth0, wlan0)')
+    
+    # Disable NAT
+    disable_nat_parser = subparsers.add_parser('disable-nat', help='Disable NAT gateway')
+    disable_nat_parser.add_argument('--vpc', required=True, help='VPC name')
+    
+    # Test Connectivity
+    test_parser = subparsers.add_parser('test', help='Test network connectivity')
+    test_parser.add_argument('--vpc', required=True, help='VPC name')
+    test_parser.add_argument('--subnet', required=True, help='Source subnet name')
+    test_parser.add_argument('--target', required=True, help='Target IP or hostname')
+    
+    # Execute command in subnet
+    exec_parser = subparsers.add_parser('exec', help='Execute command in subnet namespace')
+    exec_parser.add_argument('--vpc', required=True, help='VPC name')
+    exec_parser.add_argument('--subnet', required=True, help='Subnet name')
+    exec_parser.add_argument('--command', required=True, help='Command to execute')
+
+    # Apply Policy
+    apply_policy_parser = subparsers.add_parser('apply-policy', help='Apply firewall policy')
+    apply_policy_parser.add_argument('--vpc', required=True, help='VPC name')
+    apply_policy_parser.add_argument('--subnet', required=True, help='Subnet name')
+    apply_policy_parser.add_argument('--policy', required=True, help='Policy JSON file path')
+    
+    args = parser.parse_args()
+    
+    if args.command == 'create-vpc':
+        create_vpc(args)
+    elif args.command == 'list-vpcs':
+        list_vpcs(args)
+    elif args.command == 'show':
+        show_info(args)
+    elif args.command == 'delete-vpc':
+        delete_vpc(args)
+    elif args.command == 'create-subnet':
+        create_subnet(args)
+    elif args.command == 'list-subnets':
+        list_subnets(args)
+    elif args.command == 'describe-subnet':
+        describe_subnet(args)
+    elif args.command == 'delete-subnet':
+        delete_subnet(args)
+    elif args.command == 'enable-nat':
+        enable_nat(args)
+    elif args.command == 'disable-nat':
+        disable_nat(args)
+    elif args.command == 'test':
+        test_connectivity(args)
+    elif args.command == 'exec':
+        exec_subnet(args)
+    else:
+        parser.print_help()
+
+if __name__ == '__main__':
+    if os.geteuid() != 0:
+        print(f"{Colors.RED}ERROR: This script must be run as root (use sudo){Colors.END}")
+        sys.exit(1)
+    main()
